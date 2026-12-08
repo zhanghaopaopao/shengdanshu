@@ -2113,6 +2113,11 @@
       }
 
       // ==================== Polaroid Photo Frames & Click Bursts ====================
+      const MAX_PHOTOS = 18;
+      const PHOTO_STORE = 'photoWall';
+      const PHOTO_SELECTION_KEY = 'files';
+      let photoDbPromise = null;
+      let photoSelectionRevision = 0;
       let photoFrames = [];
       let activePhotoIdx = 0;
       let slideshowTimer = null;
@@ -2274,9 +2279,12 @@
         ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
       }
 
-      function setPolaroidItems(items) {
+      function setPolaroidItems(list) {
+        for (const frame of photoFrames) {
+          if (frame.url.startsWith('blob:')) URL.revokeObjectURL(frame.url);
+        }
         photoFrames = [];
-        const list = items.slice(0, 18);
+        hoverPhoto = null;
         list.forEach((item, idx) => {
           const img = new Image();
           img.src = item.url;
@@ -2308,15 +2316,20 @@
           });
         });
         document.getElementById('btnPhotos').classList.toggle('active', photoFrames.length > 0);
+        if (photoFrames.length && photoModal.classList.contains('show')) {
+          showPhotoAt(0);
+        } else {
+          if (!photoFrames.length) closePhotoModal();
+          modalImg.removeAttribute('src');
+        }
       }
 
-      function loadDefaultPolaroids(announce = false) {
+      function loadDefaultPolaroids() {
         const cards = DEFAULT_PHOTO_CARDS.map((spec, i) => ({
           url: renderArtCardUrl(spec, i),
           caption: spec.caption
         }));
         setPolaroidItems(cards);
-        if (announce) showToast('已恢复 6 张默认照片');
       }
 
       function formatPhotoCaption(filename, idx) {
@@ -2328,14 +2341,70 @@
       }
 
       function layoutPhotoFrames(files) {
-        const list = Array.from(files).slice(0, 18);
-        if (!list.length) return;
-        const items = list.map((file, i) => ({
+        const items = files.slice(0, MAX_PHOTOS).map((file, i) => ({
           url: URL.createObjectURL(file),
           caption: formatPhotoCaption(file.name, i)
         }));
         setPolaroidItems(items);
-        showToast(`已添加 ${list.length} 张照片，点击照片可放大。`, 3400);
+      }
+
+      function openPhotoDatabase() {
+        if (!photoDbPromise) {
+          photoDbPromise = new Promise((resolve, reject) => {
+            const request = window.indexedDB.open('christmas-tree-photos', 1);
+            request.onupgradeneeded = () => request.result.createObjectStore(PHOTO_STORE);
+            request.onsuccess = () => {
+              const database = request.result;
+              database.onversionchange = () => {
+                database.close();
+                photoDbPromise = null;
+              };
+              resolve(database);
+            };
+            request.onerror = () => reject(request.error);
+          }).catch(error => {
+            photoDbPromise = null;
+            throw error;
+          });
+        }
+        return photoDbPromise;
+      }
+
+      async function requestPhotoStore(mode, operation) {
+        const database = await openPhotoDatabase();
+        return new Promise((resolve, reject) => {
+          const transaction = database.transaction(PHOTO_STORE, mode);
+          const request = operation(transaction.objectStore(PHOTO_STORE));
+          transaction.oncomplete = () => resolve(request.result);
+          transaction.onabort = () => reject(transaction.error);
+        });
+      }
+
+      async function restorePhotoSelection() {
+        let files;
+        try {
+          files = await requestPhotoStore('readonly', store => store.get(PHOTO_SELECTION_KEY));
+        } catch {}
+        if (photoSelectionRevision !== 0) return;
+        if (Array.isArray(files) && files.every(file => file instanceof Blob)) {
+          layoutPhotoFrames(files);
+        } else {
+          loadDefaultPolaroids();
+        }
+      }
+
+      async function updatePhotoSelection(files, message) {
+        const revision = ++photoSelectionRevision;
+        if (files === null) loadDefaultPolaroids();
+        else layoutPhotoFrames(files);
+        try {
+          await requestPhotoStore('readwrite', store => files === null
+            ? store.delete(PHOTO_SELECTION_KEY)
+            : store.put(files, PHOTO_SELECTION_KEY));
+          if (revision === photoSelectionRevision) showToast(message);
+        } catch {
+          if (revision === photoSelectionRevision) showToast('本次更改未能保存，重新打开页面后可能恢复之前的照片。', 4000);
+        }
       }
 
       const photoModal = document.getElementById('photoModal');
@@ -2996,18 +3065,16 @@
         else photoInput.click();
       });
       document.getElementById('btnUploadPhotos').addEventListener('click', () => photoInput.click());
-      document.getElementById('btnDefaultPhotos').addEventListener('click', () => loadDefaultPolaroids(true));
-      photoInput.addEventListener('change', (e) => {
-        if (e.target.files && e.target.files.length > 0) {
-          layoutPhotoFrames(e.target.files);
-          photoInput.value = '';
-        }
+      document.getElementById('btnDefaultPhotos').addEventListener('click', () => {
+        updatePhotoSelection(null, '已恢复 6 张默认照片');
+      });
+      photoInput.addEventListener('change', () => {
+        const files = Array.from(photoInput.files).slice(0, MAX_PHOTOS);
+        photoInput.value = '';
+        if (files.length) updatePhotoSelection(files, `已将 ${files.length} 张照片保存到此浏览器。`);
       });
       document.getElementById('btnClearPhotos').addEventListener('click', () => {
-        photoFrames = [];
-        document.getElementById('btnPhotos').classList.remove('active');
-        closePhotoModal();
-        showToast('已清空照片');
+        updatePhotoSelection([], '已清空照片');
       });
 
       const panel = document.getElementById('controlPanel');
@@ -3272,7 +3339,7 @@
 
       window.addEventListener('resize', resize);
       resize();
-      loadDefaultPolaroids(false);
+      restorePhotoSelection();
       setTopper(topperMode);
       applyTheme(currentThemeKey);
       startOpeningAnimation();
