@@ -856,6 +856,8 @@
         width: window.innerWidth,
         height: window.innerHeight,
         dpr: Math.min(window.devicePixelRatio || 1, 2),
+        particleDpr: 1,
+        crispParticles: 0,
         rotY: 0,
         targetRotY: 0,
         velY: 0,
@@ -934,15 +936,18 @@
         uniform vec2 uResolution;
         uniform vec2 uCenter;
         uniform float uDpr;
+        uniform float uCrispParticles;
 
         varying vec3 vColor;
         varying float vAlpha;
         varying float vShape;
+        varying mediump float vCrisp;
 
         void main() {
           float pType = aMeta.x;
           vShape = aMeta.z;
           vColor = aColor;
+          vCrisp = pType < 2.5 ? uCrispParticles : 0.0;
 
           // 5: Background stars & 6: Soft ambient sky dust
           if (pType > 4.5) {
@@ -1054,32 +1059,36 @@
         varying vec3 vColor;
         varying float vAlpha;
         varying float vShape;
+        varying mediump float vCrisp;
 
         void main() {
           vec2 uv = gl_PointCoord - vec2(0.5);
           float d2 = dot(uv, uv);
           if (d2 > 0.25) discard;
 
-          float edgeFade = smoothstep(0.25, 0.04, d2);
+          float edgeFade = 1.0 - smoothstep(0.04, 0.25, d2);
+          float coreGain = mix(1.0, 1.15, vCrisp);
+          float haloGain = mix(0.72, 0.44, vCrisp);
+          float haloDecay = mix(1.0, 1.5, vCrisp);
           float intensity = 0.0;
           vec3 col = vColor;
 
           if (vShape < 0.5) {
             float core = exp(-d2 * 60.0);
-            float halo = exp(-d2 * 10.0) * 0.72 * edgeFade;
-            intensity = core + halo;
+            float halo = exp(-d2 * 10.0 * haloDecay) * haloGain * edgeFade;
+            intensity = core * coreGain + halo;
             col = mix(vColor * 1.24, vec3(1.0), core * 0.54);
           } else if (vShape < 1.5) {
             float d = length(uv);
             float rayH = exp(-abs(uv.y) * 34.0) * exp(-abs(uv.x) * 6.5);
             float rayV = exp(-abs(uv.x) * 34.0) * exp(-abs(uv.y) * 6.5);
             float core = exp(-d * d * 48.0);
-            intensity = (core * 0.95 + (rayH + rayV) * 0.78) * edgeFade;
+            intensity = (core * 0.95 * coreGain + (rayH + rayV) * mix(0.78, 0.62, vCrisp)) * edgeFade;
             col = mix(vColor * 1.18, vec3(1.0), clamp(core * 0.7 + (rayH + rayV) * 0.42, 0.0, 1.0));
           } else {
             float core = exp(-d2 * 28.0) * edgeFade;
-            float halo = exp(-d2 * 8.5) * 0.72 * edgeFade;
-            intensity = core * 0.85 + halo;
+            float halo = exp(-d2 * 8.5 * haloDecay) * haloGain * edgeFade;
+            intensity = core * 0.85 * coreGain + halo;
             col = mix(vColor * 1.22, vec3(1.0), core * 0.50);
           }
 
@@ -1117,7 +1126,8 @@
         uCamDist: gl.getUniformLocation(program, 'uCamDist'),
         uResolution: gl.getUniformLocation(program, 'uResolution'),
         uCenter: gl.getUniformLocation(program, 'uCenter'),
-        uDpr: gl.getUniformLocation(program, 'uDpr')
+        uDpr: gl.getUniformLocation(program, 'uDpr'),
+        uCrispParticles: gl.getUniformLocation(program, 'uCrispParticles')
       };
 
       const staticVbo = gl.createBuffer();
@@ -2545,7 +2555,12 @@
       function resize() {
         state.width = window.innerWidth;
         state.height = window.innerHeight;
-        state.dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const pixelRatio = window.devicePixelRatio || 1;
+        const compactView = state.width <= 680 ||
+          (state.height <= 680 && window.matchMedia('(pointer: coarse)').matches);
+        state.dpr = Math.min(pixelRatio, 2);
+        state.particleDpr = Math.min(pixelRatio, compactView ? 2.5 : 2);
+        state.crispParticles = compactView ? 1 : 0;
 
         for (const [c, ctx] of [[fwBackCanvas, fwBackCtx], [fwFrontCanvas, fwFrontCtx], [ovCanvas, ovCtx]]) {
           c.width = Math.floor(state.width * state.dpr);
@@ -2553,8 +2568,8 @@
           ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
         }
 
-        glCanvas.width = Math.floor(state.width * state.dpr);
-        glCanvas.height = Math.floor(state.height * state.dpr);
+        glCanvas.width = Math.floor(state.width * state.particleDpr);
+        glCanvas.height = Math.floor(state.height * state.particleDpr);
         gl.viewport(0, 0, glCanvas.width, glCanvas.height);
       }
 
@@ -2624,7 +2639,8 @@
         gl.uniform1f(loc.uCamDist, camDist);
         gl.uniform2f(loc.uResolution, w, h);
         gl.uniform2f(loc.uCenter, cx, cy);
-        gl.uniform1f(loc.uDpr, state.dpr);
+        gl.uniform1f(loc.uDpr, state.particleDpr);
+        gl.uniform1f(loc.uCrispParticles, state.crispParticles);
 
         bindBufferAttribs(staticVbo);
         gl.drawArrays(gl.POINTS, 0, particleCount);
@@ -3122,8 +3138,8 @@
       });
 
       // ==================== Background Music (Song Track + Music Box Fallback) ====================
-      const BGM_SRC = '';
-      const BGM_LABEL = '音乐盒';
+      const BGM_SRC = './na-shi-yu.mp3';
+      const BGM_LABEL = '徐良 · 那时雨';
       let bgmAudio = null;
       let audioCtx = null, musicPlaying = false, musicTimer = null, noteIndex = 0;
       const MELODY = [
@@ -3171,7 +3187,7 @@
         if (mobM) mobM.classList.toggle('active', on);
       }
 
-      async function toggleMusic(silentIfBlocked = false) {
+      async function toggleMusic() {
         if (musicPlaying) {
           setMusicUi(false);
           clearTimeout(musicTimer);
@@ -3190,9 +3206,7 @@
             setMusicUi(true);
             showToast(`♪ ${BGM_LABEL}`);
             return;
-          } catch (err) {
-            if (silentIfBlocked) return;
-          }
+          } catch {}
         }
         if (!audioCtx) {
           const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -3201,19 +3215,10 @@
         if (audioCtx.state === 'suspended') audioCtx.resume();
         setMusicUi(true);
         scheduleNextNote();
-        showToast(`已开启${BGM_LABEL} ♪`);
+        showToast('已开启音乐盒 ♪');
       }
 
-      document.getElementById('btnMusic').addEventListener('click', () => toggleMusic(false));
-      if (BGM_SRC) {
-        const unlockBgmOnce = () => {
-          if (!musicPlaying) toggleMusic(true);
-          window.removeEventListener('pointerdown', unlockBgmOnce);
-          window.removeEventListener('keydown', unlockBgmOnce);
-        };
-        window.addEventListener('pointerdown', unlockBgmOnce, { once: true });
-        window.addEventListener('keydown', unlockBgmOnce, { once: true });
-      }
+      document.getElementById('btnMusic').addEventListener('click', toggleMusic);
 
       // ==================== Hand Gesture Control ====================
       const btnGesture = document.getElementById('btnGesture');
